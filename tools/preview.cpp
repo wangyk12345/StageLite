@@ -173,8 +173,8 @@ int render(){
         int pw=scaled(Panel::W,120),ph=scaled(Panel::H,120),x=(W-pw)/2,y=(H-ph)/2;
         Surface content(pw,ph);panel.draw(content.dc,rect(0,0,pw,ph));GdiFlush();
         gp::Bitmap image(pw,ph,pw*4,PixelFormat32bppRGB,(BYTE*)content.pixels);
-        for(int j=20;j>=1;j--)p.r(x-j*1.6f,y-j+12,pw+j*3.2f,ph+j*2,13+j,0x0509193c);
-        gp::GraphicsPath crop;roundPath(crop,x,y,pw,ph,13);g.SetClip(&crop);g.DrawImage(&image,x,y,pw,ph);
+        for(int j=18;j>=1;j--)p.r(x-j*1.2f,y-j+7,pw+j*2.4f,ph+j*2,35+j,0x0209193c);
+        gp::GraphicsPath crop;continuous(crop,x,y,pw,ph,scaled(28,panel.dpi));g.SetClip(&crop);g.DrawImage(&image,x,y,pw,ph);
     }
     return out.Save(L"build/dual-preview.png",&png,nullptr)==gp::Ok?0:1;
 }

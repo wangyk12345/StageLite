@@ -7,7 +7,7 @@
 // forcibly stopped. A successful hand-off waits for the previous manager's
 // normal window restoration and hotkey cleanup before taking ownership.
 namespace instance {
-constexpr int revision=3;
+constexpr int majorVersion=3,revision=1000;
 inline bool elevated(){return integrity(GetCurrentProcess())>=SECURITY_MANDATORY_HIGH_RID;}
 inline bool sameExecutable(HANDLE process){
     wstring path(32768,0),ours=Startup::executable();
@@ -68,7 +68,7 @@ struct Single {
         DWORD pid=pidOf(old);
         auto major=ask(old,Version);
         bool restart=args&&adminArgs(pid)==args&&elevated();
-        if(!restart&&(major>2||(major==2&&ask(old,Revision)>=revision))){
+        if(!restart&&(major>majorVersion||(major==majorVersion&&ask(old,Revision)>=revision))){
             AllowSetForegroundWindow(pid);PostMessage(old,showPanel,0,0);return false;
         }
         HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);

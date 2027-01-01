@@ -27,8 +27,14 @@ using std::clamp;
 using std::lround;
 namespace gp = Gdiplus;
 inline HINSTANCE module;
+// Stable Windows 11 DWM values, also usable with older MinGW-w64 headers.
+// Unsupported attributes simply fail on older versions of Windows.
+namespace backdrop {
+constexpr DWORD darkMode=20,cornerPreference=33,systemType=38;
+constexpr int none=1,transient=3;
+}
 inline constexpr wchar_t brand[] = L"轻台 · 台前调度";
-inline constexpr wchar_t versionText[]=L"2.3.0";
+inline constexpr wchar_t versionText[]=L"3.1.0";
 inline int width(RECT r) { return r.right-r.left; }
 inline int height(RECT r) { return r.bottom-r.top; }
 inline RECT rect(int x,int y,int w,int h) {return {x,y,x+w,y+h};}
@@ -123,7 +129,9 @@ struct Options {
     bool recent=true, fit=true, together=true, desktop=true, motion=true,outerNear=true;
     bool glass=false,pinch=true;
     Sides sides=Both;
-    int depth=2,speed=100;
+    int depth=2,speed=100,style=1,theme=0;
+    int travelMs()const{return duration(style==0?120:style==2?360:240);}
+    int hoverMs()const{return duration(style==0?105:style==2?260:175);}
     int duration(int normal) const{return MulDiv(normal,100,snapSpeed(speed));}
     wstring path;
     bool first=true;
@@ -148,8 +156,12 @@ struct Options {
         depth=int(GetPrivateProfileInt(L"Stage",L"Depth",2,path.c_str()));
         if(depth<1||depth>3)depth=2;
         outerNear=GetPrivateProfileInt(L"Stage",L"OuterNear",1,path.c_str())!=0;
-        glass=GetPrivateProfileInt(L"Stage",L"Glass",0,path.c_str())==1;
+        theme=int(GetPrivateProfileInt(L"Stage",L"Theme",0,path.c_str()));
+        if(theme<0||theme>2)theme=0;
+        glass=GetPrivateProfileInt(L"Stage",L"Glass",first?1:0,path.c_str())==1;
         pinch=GetPrivateProfileInt(L"Stage",L"Pinch",1,path.c_str())!=0;
+        style=int(GetPrivateProfileInt(L"Stage",L"MotionStyle",1,path.c_str()));
+        if(style<0||style>2)style=1;
         speed=int(GetPrivateProfileInt(L"Stage",L"Speed",100,path.c_str()));
         speed=speed>=speedMin&&speed<=speedMax?snapSpeed(speed):100;
     }
@@ -162,8 +174,10 @@ struct Options {
         for(int i=1;i<=5;i++)WritePrivateProfileString(L"Stage",key(i),*option(i)?L"1":L"0",path.c_str());
         WritePrivateProfileString(L"Stage",L"Sides",std::to_wstring(sides).c_str(),path.c_str());
         WritePrivateProfileString(L"Stage",L"Depth",std::to_wstring(depth).c_str(),path.c_str());
+        WritePrivateProfileString(L"Stage",L"MotionStyle",std::to_wstring(style).c_str(),path.c_str());
         WritePrivateProfileString(L"Stage",L"Speed",std::to_wstring(speed).c_str(),path.c_str());
         WritePrivateProfileString(L"Stage",L"OuterNear",outerNear?L"1":L"0",path.c_str());
+        WritePrivateProfileString(L"Stage",L"Theme",std::to_wstring(theme).c_str(),path.c_str());
         WritePrivateProfileString(L"Stage",L"Glass",glass?L"1":L"0",path.c_str());
         WritePrivateProfileString(L"Stage",L"Pinch",pinch?L"1":L"0",path.c_str());
     }

@@ -23,6 +23,8 @@ inline wstring windowState(Desktop& desk,const Rail& rail,const Options& opt,HWN
         return i->group==desk.model.active?L"已在台前 · 管理员应用，仅预览":L"已加入 · 管理员应用，仅预览";
     }
     if(!c.allowed(true))return statusText(c.status);
+    if(!i&&desk.rules.read(c.app)==Rule::Ignore)return L"已忽略，点按可恢复管理";
+    if(i&&i->parent)return L"附属窗口，随主窗口一起切换";
     if(!i||!i->valid()||!i->available)return statusText(c.status);
     if(i->dismissed)return L"已从侧栏移出，点按可恢复";
     if(desk.suspended)return L"全屏期间已暂停侧栏";

@@ -3,15 +3,43 @@
 
 using Group=unsigned long long;
 using Icon=std::shared_ptr<HICON__>;
+inline uint64_t appKey(const wstring& app){
+    // Non-secret matching key. The full process path stays in memory.
+    uint64_t k=14695981039346656037ULL;
+    for(auto c:app)k=(k^c)*1099511628211ULL;
+    return k;
+}
+enum class Rule { Default, Together, Separate, KeepVisible, Ignore };
+struct AppRules {
+    wstring path;
+    Rule read(const wstring& app)const{
+        if(path.empty())return Rule::Default;
+        auto key=std::to_wstring(appKey(app));
+        auto n=GetPrivateProfileInt(L"AppRules",key.c_str(),0,path.c_str());
+        return n<=UINT(Rule::Ignore)?Rule(n):Rule::Default;
+    }
+    bool save(const wstring& app,Rule rule)const{
+        auto key=std::to_wstring(appKey(app));
+        auto value=std::to_wstring(int(rule));
+        return !path.empty()&&WritePrivateProfileString(L"AppRules",key.c_str(),
+            rule==Rule::Default?nullptr:value.c_str(),path.c_str());
+    }
+};
 struct Item {
     HWND hwnd{};
+    HWND parent{}; // nearest managed owner in the same process
     DWORD pid{};
+    uint64_t identity=0; // valid only during this process, never serialized
     wstring app,title;
     Icon icon;
     Group group=0;
     uint64_t when=0;
     WINDOWPLACEMENT original{};
     RECT last{};
+    // Background groups adopt saved geometry only when actually shown.
+    RECT planned{},savedWork{};
+    bool plannedMax=false;
+    Rule rule=Rule::Default;
     bool available=true;  // belongs to the current virtual desktop
     bool manual=false;    // user explicitly assigned a group
     bool optedIn=false;   // explicit approval of this HWND only
@@ -35,6 +63,29 @@ struct Model {
         for(auto& i:items)if(i.hwnd==w)return &i;
         return nullptr;
     }
+    Item* family(Item* i){
+        for(size_t n=0;i&&i->parent&&n<items.size();++n){
+            auto owner=get(i->parent);
+            if(!owner||owner->previewOnly||i->previewOnly||owner->pid!=i->pid||
+               !owner->available||!i->available)break;
+            i=owner;
+        }
+        return i;
+    }
+    void alignFamilies(){
+        for(auto& i:items){
+            auto head=family(&i);
+            if(head==&i)continue;
+            i.group=head->group;i.manual=head->manual;i.side=head->side;
+            i.pinned=head->pinned;i.dismissed=head->dismissed;
+        }
+        if(auto i=family(get(focus))){active=i->group;focus=i->hwnd;}
+    }
+    vector<Item*> independent(Group key){
+        auto v=group(key);
+        v.erase(std::remove_if(v.begin(),v.end(),[&](Item* i){return family(i)!=i;}),v.end());
+        return v;
+    }
     vector<Item*> ordered(){
         vector<Item*> v;
         for(auto& i:items)if(i.available&&!i.dismissed)v.push_back(&i);
@@ -53,17 +104,23 @@ struct Model {
         return v;
     }
     Group newGroup(const Item& add,bool together){
+        if(add.rule==Rule::Together)together=true;
+        if(add.rule==Rule::Separate)together=false;
         if(together && !add.app.empty()&&!add.previewOnly)
             for(auto& i:items)
-                if(&i!=&add && i.available && i.group && !i.manual && !i.previewOnly&&i.app==add.app)return i.group;
+                if(&i!=&add&&i.available&&i.group&&!i.parent&&!i.manual&&!i.previewOnly&&
+                    i.rule!=Rule::Separate&&i.app==add.app)return i.group;
         return ++counter;
     }
     void add(Item i,bool together){
+        static uint64_t serial=0;
+        i.identity=++serial;
         i.group=newGroup(i,together);
         for(auto& member:items)if(member.group==i.group){
             i.side=member.side;i.pinned=member.pinned;break;
         }
         i.when=++clock;items.push_back(std::move(i));
+        if(items.back().parent)alignFamilies();
     }
     void assign(Group id,Sides side,bool pin=false){
         for(auto& i:items)if(i.group==id){i.side=side;i.pinned=pin;}
@@ -73,15 +130,17 @@ struct Model {
     bool dismiss(HWND lead){
         auto target=get(lead);
         if(!target||!target->available||target->dismissed||target->group==active)return false;
-        auto members=group(target->group);
+        auto members=independent(target->group);
         if(members.empty()||members.front()!=target)return false;
         for(auto i:members)if(i==target||(!target->app.empty()&&i->app==target->app))
             i->dismissed=true;
+        alignFamilies();
         return true;
     }
     void returnApp(Item& target){
+        auto head=family(&target);
         for(auto& i:items)if(i.available&&i.group==target.group&&
-            (&i==&target||(!target.app.empty()&&i.app==target.app)))i.dismissed=false;
+            (family(&i)==head||(!head->app.empty()&&family(&i)->app==head->app)))i.dismissed=false;
     }
     void select(Item* i){
         // When a window is taken off a shelf, the outgoing group takes the
@@ -123,7 +182,8 @@ struct Model {
     void regroup(bool together){
         // Automatic grouping never destroys a manually constructed work set.
         for(auto& i:items)if(i.available&&!i.manual)i.group=0;
-        for(auto& i:items)if(i.available&&!i.manual)i.group=newGroup(i,together);
+        for(auto& i:items)if(i.available&&!i.manual&&family(&i)==&i)i.group=newGroup(i,together);
+        alignFamilies();
         for(auto i:ordered()){
             auto list=group(i->group);
             if(list.empty()||list.front()!=i)continue;
@@ -143,16 +203,22 @@ struct Model {
         }
         if(active==from)active=to;
     }
-    void detach(Item* i){
-        if(!i||group(i->group).size()<2)return;
+    bool detach(Item* i){
+        if(!i||independent(i->group).size()<2)return false;
+        i=family(i);
+        bool moveFocus=family(get(focus))==i;
+        Group old=i->group;
         i->manual=true;i->group=++counter;i->when=++clock;i->pinned=false;i->side=0;
-        if(i->hwnd==focus) {
-            auto members=group(active);
+        alignFamilies();
+        if(moveFocus){
+            auto members=independent(old);
             select(members.empty()?nullptr:members.front());
         }
+        return true;
     }
     void split(Group id){
-        for(auto i:group(id)){i->group=++counter;i->manual=true;}
+        for(auto i:independent(id)){i->group=++counter;i->manual=true;}
+        alignFamilies();
         if(auto i=get(focus))active=i->group;
     }
 };
