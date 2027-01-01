@@ -1,6 +1,6 @@
 #pragma once
 #include "model.h"
-#include "perspective.h"
+#include "motion.h"
 #include "pinch.h"
 
 constexpr UINT MSG_PICK=WM_APP+11, MSG_JOIN=WM_APP+12, MSG_MENU=WM_APP+13;
@@ -125,6 +125,8 @@ struct Card {
     bool glass=false,pinchEnabled=false;
     Pinch pinch;
     float open=0,startOpen=0;
+    float reflection=.3f,goal=.3f;
+    LONGLONG lastLight=0;
     HWND owner{},overlay{},tip{};
     Screen screen{};
     Group key{};
@@ -136,8 +138,9 @@ struct Card {
     Page pages[3];
     int left=0,top=0,targetY=0,baseY=0,baseX=0,cw=0,ch=0;
     int startX=0,startY=0,decks=0;
-    int duration=175;
-    ULONGLONG start=0;
+    int duration=175,style=1;
+    LONGLONG start=0;
+    bool moving=false;
     bool hover=false,motion=true,press=false,drag=false,shown=false;
     POINT down{};
     bool owns(HWND w)const{
@@ -175,6 +178,15 @@ struct Card {
             if(!self->press){
                 TRACKMOUSEEVENT track{sizeof track,TME_LEAVE,w,0};
                 TrackMouseEvent(&track);self->enter();
+                if(self->glass&&self->motion){
+                    auto pt=mouse();
+                    self->goal=clamp((pt.x-self->left+.55f*(pt.y-self->top))/
+                                     max(1.f,self->cw+.55f*self->ch),0.f,1.f);
+                    if(!self->moving&&std::abs(self->goal-self->reflection)>.016f){
+                        self->moving=true;self->lastLight=motion::ticks();
+                        PostMessage(self->owner,motion::wake,0,0);
+                    }
+                }
             }else self->dragMove();
             return 0;
         case WM_MOUSELEAVE:if(!self->press) SetTimer(self->overlay,3,65,nullptr);return 0;
@@ -200,7 +212,6 @@ struct Card {
         case WM_RBUTTONUP:
             self->hideTip();PostMessage(self->owner,MSG_MENU,(WPARAM)self->lead,0);return 0;
         case WM_TIMER:
-            if(wp==1)self->animate();
             if(wp==2){KillTimer(w,2);if(self->hover&&!self->press)self->showTip();}
             if(wp==3){
                 KillTimer(w,3);
@@ -262,7 +273,7 @@ struct Card {
     }
     int px(int n)const{return screen.px(n);}
     static void decorate(gp::Graphics& g,const PageShape& page,int layer,Sides edge,
-                         int dpi,float focus,bool glass=false){
+                         int dpi,float focus,bool glass=false,float shine=.3f){
         auto save=g.Save();g.TranslateTransform(float(page.box.left),float(page.box.top));
         gp::GraphicsPath outline;
         auto& proj=page.project;proj.path(outline,page.radius);
@@ -299,20 +310,20 @@ struct Card {
         tint.SetWrapMode(gp::WrapModeTileFlipX);
         g.FillPath(&tint,&outline);
         g.SetCompositingMode(gp::CompositingModeSourceOver);
-        stroke((DWORD(123+int(106*focus))<<24)|0x00ffffff,max(1.f,(.85f+.5f*focus)*unit));
-        if(glass){
-            gp::LinearGradientBrush reflection(gp::PointF(0,0),gp::PointF(proj.w*.32f,proj.h),
-                gp::Color(0x42ffffff),gp::Color(0x0537a6ff));
-            gp::Color colors[]={gp::Color(0x49ffffff),gp::Color(0x0dffffff),gp::Color(0x00ffffff),gp::Color(0x1668bbff)};
-            float stops[]={0,.22f,.47f,1};
-            reflection.SetInterpolationColors(colors,stops,4);reflection.SetWrapMode(gp::WrapModeTileFlipXY);
-            g.FillPath(&reflection,&outline);
-            stroke(0x3cc7e8ff,3.8f*unit);
-            gp::LinearGradientBrush rim(gp::PointF(0,0),gp::PointF(proj.w*.54f,proj.h),
-                gp::Color(0xffffffff),gp::Color(0xc8def3ff));
-            gp::Color glints[]={gp::Color(0xffffffff),gp::Color(0x48ffffff),gp::Color(0xf8ecffff)};
-            float pos[]={0,.51f,1.f};rim.SetInterpolationColors(glints,pos,3);
-            gp::Pen edgeLight(&rim,1.45f*unit);g.DrawPath(&edgeLight,&outline);
+        if(!glass)stroke((DWORD(123+int(106*focus))<<24)|0x00ffffff,max(1.f,(.85f+.5f*focus)*unit));
+        else{
+            // Keep the application itself crisp. Light is confined to the
+            // projected rim with a second, slightly inset reflection.
+            auto inner=g.Save();g.TranslateTransform(.35f*unit,1.15f*unit);
+            stroke(0x35121e36,1.5f*unit);g.Restore(inner);
+            gp::LinearGradientBrush rim(gp::PointF(0,0),gp::PointF(proj.w,proj.h*.55f),
+                gp::Color(0xbaffffff),gp::Color(0x46172a40));
+            float spot=.19f+clamp(shine,0.f,1.f)*.62f;
+            gp::Color glints[]={gp::Color(0xddffffff),gp::Color(0x69ffffff),
+                gp::Color((DWORD(150+105*focus)<<24)|0xffffff),gp::Color(0x57eff8ff),gp::Color(0x6e142741)};
+            float pos[]={0,spot-.18f,spot,spot+.18f,1};
+            rim.SetInterpolationColors(glints,pos,5);rim.SetWrapMode(gp::WrapModeTileFlipXY);
+            gp::Pen edgeLight(&rim,1.15f*unit);g.DrawPath(&edgeLight,&outline);
         }
         g.Restore(save);
     }
@@ -324,6 +335,10 @@ struct Card {
             pages[k].configure(device,owner,this,windows[k],geometry,k);
         }
         for(int k=decks;k<3;k++)pages[k].release();
+        overlayImage(avail);
+        move(left,top,true);
+    }
+    void overlayImage(int avail){
         Surface s(cw,ch);if(!s.pixels)return;
         int size=clamp(avail/4,px(22),px(35)),space=int(size*.9);
         int count=min(int(icons.size()),3);
@@ -338,7 +353,7 @@ struct Card {
             gp::Bitmap bmp(cw,ch,cw*4,PixelFormat32bppPARGB,(BYTE*)s.pixels);
             gp::Graphics g(&bmp);g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
             g.Clear(0);
-            for(int k=decks-1;k>=0;k--)decorate(g,pages[k].shape,k,outerNear?side:otherSide(side),screen.dpi,open,glass);
+            for(int k=decks-1;k>=0;k--)decorate(g,pages[k].shape,k,outerNear?side:otherSide(side),screen.dpi,open,glass,reflection);
             for(int j=0;j<count;j++){
                 int x=ix+j*space;
                 for(int d=3;d>=0;d--)rounded(g,x-d,iy+px(2)-d,size+d*2,size+d*2,size*.29f,0x17041123);
@@ -348,7 +363,6 @@ struct Card {
         int inset=max(1,size/13);
         for(int k=0;k<count;k++)iconOn(s,icons[k].get(),ix+k*space+inset,iy+inset,size-inset*2);
         s.present(overlay,left,top);
-        move(left,top,true);
     }
     void move(int x,int y,bool raise=false){
         left=x;top=y;
@@ -365,20 +379,31 @@ struct Card {
         targetY=baseY-(hover?px(3):0);
         startOpen=open;
         if(!motion || (left==baseX&&top==targetY&&open==float(hover))){
-            KillTimer(overlay,1);
+            moving=false;
             if(open!=float(hover)){open=float(hover);render();}
             move(baseX,targetY);return;
         }
-        start=GetTickCount64();startX=left;startY=top;SetTimer(overlay,1,15,nullptr);
+        start=motion::ticks();startX=left;startY=top;
+        moving=true;PostMessage(owner,motion::wake,0,0);
     }
-    void animate(){
-        double t=min(1.,double(GetTickCount64()-start)/duration);
-        double a=1.-(1.-t)*(1.-t)*(1.-t);
-        float tilt=t>=1?float(hover):startOpen+(float(hover)-startOpen)*float(a);
+    void animate(LONGLONG now){
+        double t=motion::elapsed(start,now,duration);
+        double a=motion::curve(t,style);
+        float tilt=clamp(startOpen+(float(hover)-startOpen)*float(a),0.f,1.f);
+        int oldX=left,oldY=top;
         left=int(lround(startX+(baseX-startX)*a));top=int(lround(startY+(targetY-startY)*a));
+        bool shine=glass&&hover&&std::abs(goal-reflection)>.016f;
+        if(shine){
+            float dt=clamp(float(now-lastLight)/motion::frequency(),.001f,.032f);
+            reflection+=(goal-reflection)*(1-std::exp(-28*dt));
+        }
+        lastLight=now;
         if(std::abs(tilt-open)>.01f||(t>=1&&tilt!=open)){open=tilt;render();}
-        else move(left,top);
-        if(t>=1.)KillTimer(overlay,1);
+        else{
+            if(shine)overlayImage(max(px(44),min(screen.thumb(),screen.lane()-px(34))));
+            if(left!=oldX||top!=oldY)move(left,top);
+        }
+        moving=t<1.||shine;
     }
     void update(const Screen& frame,const vector<Item*>& group,int y,bool animated,
                 Sides newSide,const Options& opts){
@@ -409,7 +434,7 @@ struct Card {
                    screen.pitch(sides)!=frame.pitch(opts.sides)||icons!=badges||depth!=opts.depth||outerNear!=opts.outerNear;
         side=newSide;sides=opts.sides;depth=opts.depth;
         outerNear=opts.outerNear;glass=opts.glass;
-        duration=opts.duration(175);
+        style=opts.style;duration=opts.hoverMs();
         screen=frame;motion=animated;windows=std::move(ids);icons=std::move(badges);aspects=std::move(ratios);
         decks=min(3,int(windows.size()));
         cw=screen.lane();ch=screen.pitch(sides);
@@ -417,7 +442,7 @@ struct Card {
         bool relocate=newAnchor||baseY!=y||baseX!=x;
         baseX=x;baseY=y;
         if(newAnchor){
-            KillTimer(overlay,1);hover=false;open=0;top=y;
+            moving=false;hover=false;open=0;top=y;
             int travel=(side==Left?-1:1)*screen.thumb()*2/3;
             if((side==Left&&screen.full.left>GetSystemMetrics(SM_XVIRTUALSCREEN))||
                (side==Right&&screen.full.right<GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)))
@@ -438,7 +463,7 @@ struct Card {
     void dragMove(){
         POINT p=mouse();int dx=p.x-down.x,dy=p.y-down.y;
         if(!drag&&abs(dx)+abs(dy)<px(8))return;
-        if(!drag){drag=true;KillTimer(overlay,1);open=1;hover=true;render();}
+        if(!drag){drag=true;moving=false;open=1;hover=true;render();}
         move(baseX+dx,baseY+dy);
         SetCursor(LoadCursor(nullptr,IDC_SIZEALL));
     }
@@ -519,7 +544,7 @@ struct Rail {
                 std::unique_ptr<Card> c;
                 for(auto& old:cards)if(old&&old->key==key){c=std::move(old);break;}
                 if(!c)c=std::make_unique<Card>(device,owner,key);
-                c->update(s,m.group(key),y+k*pitch,motion,side,options);
+                c->update(s,m.independent(key),y+k*pitch,motion,side,options);
                 now.push_back(std::move(c));
             }
         }
@@ -538,8 +563,13 @@ struct Flight {
     Sides side=Left;
     bool outerNear=true;
     float angle=0,radius=0;
-    int duration=176;
-    ULONGLONG started=0;
+    int duration=240,style=1;
+    bool composed=false;
+    double fromProgress=0,toProgress=1;
+    double progress(double t)const{
+        return fromProgress+(toProgress-fromProgress)*motion::curve(t,style);
+    }
+    LONGLONG started=0;
     RECT origin{},dest{};
     static constexpr auto type=L"StageLite.Transition";
     void clear(){
@@ -547,9 +577,30 @@ struct Flight {
         projected.clear();device.reset();
         thumb=nullptr;
         if(view)DestroyWindow(view);
-        view=nullptr;source=nullptr;
+        view=nullptr;source=nullptr;composed=false;
     }
     ~Flight(){clear();}
+    bool compose(){
+        RECT area{};UnionRect(&area,&origin,&dest);
+        if(!SetWindowPos(view,HWND_TOPMOST,area.left,area.top,width(area),height(area),
+                         SWP_NOACTIVATE|SWP_NOOWNERZORDER))return false;
+        auto matrix=[&](double time){
+            float t=float(progress(time));
+            auto mix=[&](int x,int y){return x+(y-x)*t;};
+            float w=max(1.f,mix(width(origin),width(dest)));
+            float h=max(1.f,mix(height(origin),height(dest)));
+            float x=mix(origin.left,dest.left)-area.left;
+            float y=mix(origin.top,dest.top)-area.top;
+            Projection p(w,h,side,angle*t,outerNear);
+            auto m=p.matrix(float(projected.tw),float(projected.th));
+            // Translation in homogeneous coordinates, including perspective.
+            m._11+=x*m._14;m._12+=y*m._14;m._41=x*m._44;m._42+=y*m._44;
+            return m;
+        };
+        if(!motion::submit(device,projected,duration,matrix))return false;
+        ShowWindow(view,SW_SHOWNOACTIVATE);
+        return true;
+    }
     bool paint(double t){
         auto lerp=[&](int a,int b){return int(lround(a+(b-a)*t));};
         int x=lerp(origin.left,dest.left),y=lerp(origin.top,dest.top);
@@ -569,38 +620,54 @@ struct Flight {
     }
     bool begin(Rail& rail,HWND from,Group group,RECT start,const Options& options){
         clear();
-        duration=options.duration(176);
+        duration=options.travelMs();style=options.style;fromProgress=0;toProgress=1;
         if(!from||!IsWindow(from)||GetSystemMetrics(SM_REMOTESESSION)||
-            width(start)<=0||height(start)<=0||int64_t(width(start))*height(start)>4000000)return false;
+            width(start)<=0||height(start)<=0||int64_t(width(start))*height(start)>9000000)return false;
         for(auto& c:rail.cards)if(c->key==group&&c->lead==from&&c->pages[0].thumb){
             dest=c->pages[0].box;OffsetRect(&dest,c->baseX,c->baseY);
             origin=start;source=from;
             auto& page=c->pages[0];
             side=c->side;angle=(float)tiltAngle(c->depth);radius=page.shape.radius;outerNear=c->outerNear;
-            DWORD style=floating|WS_EX_TRANSPARENT;
-            if(page.projected)style|=WS_EX_NOREDIRECTIONBITMAP;
-            view=CreateWindowEx(style,type,L"",WS_POPUP,start.left,start.top,
+            DWORD windowStyle=floating|WS_EX_TRANSPARENT;
+            if(page.projected)windowStyle|=WS_EX_NOREDIRECTIONBITMAP;
+            view=CreateWindowEx(windowStyle,type,L"",WS_POPUP,start.left,start.top,
                     width(start),height(start),rail.owner,nullptr,module,nullptr);
             if(!view)break;
             excludeFromPeek(view);
             int rounded=2;
-            DwmSetWindowAttribute(view,DWMWA_WINDOW_CORNER_PREFERENCE,&rounded,sizeof rounded);
+            DwmSetWindowAttribute(view,backdrop::cornerPreference,&rounded,sizeof rounded);
             if(page.projected){
                 device=rail.device;
                 PageShape first{start,Projection(float(width(start)),float(height(start)),side,0),radius};
-                if(!projected.init(device,view,source,page.native.cx,page.native.cy,first))break;
+                // Bound the temporary surface on 4K screens while retaining
+                // the source's full geometry in the compositor transform.
+                if(!projected.init(device,view,source,page.native.cx,page.native.cy,first,2000000))break;
                 thumb=projected.thumb;
             }else if(FAILED(DwmRegisterThumbnail(view,from,&thumb)))break;
-            if(paint(0)){
-                started=GetTickCount64();return true;
+            composed=projected.thumb&&compose();
+            if(composed||paint(0)){
+                started=motion::ticks();return true;
             }
             break;
         }
         clear();return false;
     }
-    bool step(){
-        double t=double(GetTickCount64()-started)/duration;
-        if(!thumb||!IsWindow(source)||t>=1.||!paint(1.-(1.-t)*(1.-t)*(1.+.45*t))){
+    // A quick second click can reverse the same visual in place. Its source
+    // and transform survive even when the corresponding shelf card disappears.
+    bool reverse(){
+        if(!view||!thumb||!IsWindow(source)||toProgress==0)return false;
+        auto now=motion::ticks();
+        fromProgress=clamp(progress(motion::elapsed(started,now,duration)),0.,1.);
+        toProgress=0;
+        duration=max(60,int(lround(duration*fromProgress)));
+        composed=projected.thumb&&compose();
+        if(!composed&&!paint(fromProgress)){clear();return false;}
+        started=motion::ticks();
+        return true;
+    }
+    bool step(LONGLONG now){
+        double t=motion::elapsed(started,now,duration);
+        if(!thumb||!IsWindow(source)||t>=1.||(!composed&&!paint(clamp(progress(t),0.,1.)))){
             clear();return false;
         }
         return true;

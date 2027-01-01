@@ -134,10 +134,11 @@ struct SharedPage {
         if(SUCCEEDED(status))status=dev.dcomp->Commit();
         return SUCCEEDED(status);
     }
-    bool init(PerspectiveDevice& dev,HWND view,HWND src,int sourceW,int sourceH,const PageShape& shape){
+    bool init(PerspectiveDevice& dev,HWND view,HWND src,int sourceW,int sourceH,const PageShape& shape,int pixelBudget=0){
         if(!dev.ready()||sourceW<1||sourceH<1)return false;
         // Use a thumbnail-sized intermediate rather than a full app-sized texture.
         float scale=min(1.f,1.6f*shape.project.h/sourceH);
+        if(pixelBudget>0)scale=min(scale,std::sqrt(float(pixelBudget)/sourceW/sourceH));
         tw=max(1,int(lround(sourceW*scale)));th=max(1,int(lround(sourceH*scale)));
         DWM_THUMBNAIL_PROPERTIES props{};
         constexpr DWORD enable3D=0x04000000;

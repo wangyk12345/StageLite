@@ -2,7 +2,7 @@
 #include "model.h"
 
 // Status shared by passive scanning and the on-demand window inspector. Never
-// persist captions, process paths, window IDs or user choices about a window.
+// persist captions, process paths, window IDs or manual enrollment consent.
 enum class WindowStatus {
     Ready, Custom, Tool, Owned, Dialog, System, Unavailable, Hidden, Secondary,
     Protected, Access, Elevated, Small, Fullscreen, Topmost, Inactive, Busy

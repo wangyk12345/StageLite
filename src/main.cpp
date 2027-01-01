@@ -1,5 +1,6 @@
 #include "desktop.h"
 #include "rail.h"
+#include "workspace.h"
 #include "panel.h"
 #include "instance.h"
 #include "inspector.h"
@@ -9,7 +10,7 @@ constexpr UINT MSG_TRAY=WM_APP+23,MSG_OTHER=WM_APP+24;
 constexpr UINT T_SYNC=1,T_RETRACT=2,T_SETTLE=3,T_DISPLAY=4,T_TRAY=5,T_FLIGHT=6,T_RECHECK=7;
 enum : UINT { ACT_TOGGLE=10,ACT_RECENT,ACT_DETACH,ACT_DESKTOP,ACT_TILE,ACT_OPTIONS,
     ACT_EXIT,ACT_ADD,ACT_SPLIT,ACT_SELECT,ACT_FOCUS,ACT_MOVE,ACT_AUTO,ACT_RESCAN,ACT_DISMISS,ACT_GROUPS=100,
-    ACT_WINDOW=2000,ACT_CHECK=12000 };
+    ACT_RULE=90,ACT_WINDOW=2000,ACT_CHECK=12000 };
 #ifdef STAGELITE_QA
 constexpr auto controlType=L"StageLite.TestOwner";
 #else
@@ -24,7 +25,9 @@ struct Manager {
     Rail rail;
     PinchGuard pinchGuard;
     Flight flight;
+    motion::Clock clock;
     Options options;
+    spaces::Library library;
     Panel panel;
     vector<HWINEVENTHOOK> hooks;
     HWINEVENTHOOK moveHook{};
@@ -158,8 +161,8 @@ struct Manager {
         quietUntil=GetTickCount64()+135;userDesktop=false;
         SetTimer(host,T_SETTLE,165,nullptr);
     }
-    void apply(bool pick=false,POINT* destination=nullptr){
-        stopFlight();
+    void apply(bool pick=false,POINT* destination=nullptr,bool preserveFlight=false){
+        if(!preserveFlight)stopFlight();
         rail.rewind();
         desk.arrange(options,pick,destination);
         settledSoon(pick?model.focus:nullptr);redraw();
@@ -190,7 +193,7 @@ struct Manager {
         if(target){
             if(model.focus!=target->hwnd)model.select(target);
         }else if(model.active){
-            auto m=model.group(model.active);
+            auto m=model.independent(model.active);
             auto visible=std::find_if(m.begin(),m.end(),[](Item* i){return !IsIconic(i->hwnd);});
             if(visible==m.end())model.select(nullptr);
             else if(IsIconic(model.focus))model.select(*visible);
@@ -212,6 +215,7 @@ struct Manager {
     void setEnabled(bool value){
         if(enabled==value)return;
         enabled=value;quietUntil=0;syncPending=false;pendingFocus=nullptr;userDesktop=false;
+        library.bind(host,enabled);
         if(enabled){
             frame.read();install();sync(true);revisit();
 #ifndef STAGELITE_QA
@@ -228,12 +232,23 @@ struct Manager {
         }
         if(!ending){tray(true);redraw();}
     }
+    void nextFrame(){
+        clock.pending=false;
+        auto now=motion::ticks();
+        bool more=false;
+        if(flight.view&&!flight.composed)more=flight.step(now);
+        for(auto& card:rail.cards)if(card->moving){
+            card->animate(now);more|=card->moving;
+        }
+        if(more)clock.request();
+    }
     void stopFlight(){
         if(flight.view){KillTimer(host,T_FLIGHT);flight.clear();}
     }
     void choose(HWND w,bool add,POINT* dest=nullptr){
         auto i=model.get(w);
         if(!enabled||!i||!i->available||!i->valid()||desk.suspended)return;
+        i=model.family(i);
         if(i->dismissed)model.returnApp(*i);
         if(i->previewOnly){
             // Only respond to an explicit switch. Let Windows decide whether
@@ -252,9 +267,15 @@ struct Manager {
             !rail.cards.empty()&&previous&&!IsIconic(previous)&&IsWindowVisible(previous);
         RECT origin=zoom?bounds(previous):RECT{};
         if(add&&model.active&&model.active!=i->group)model.merge(i->group,model.active);
-        model.select(i);apply(true,dest);
-        if(zoom&&flight.begin(rail,previous,before,origin,options)&&!SetTimer(host,T_FLIGHT,15,nullptr))
-            flight.clear();
+        bool returning=zoom&&flight.source==i->hwnd;
+        model.select(i);apply(true,dest,returning);
+        if(returning)KillTimer(host,T_FLIGHT);
+        if(!zoom)return;
+        bool began=returning?flight.reverse():flight.begin(rail,previous,before,origin,options);
+        if(began){
+            if(!flight.composed)clock.request();
+            else if(!SetTimer(host,T_FLIGHT,flight.duration,nullptr))flight.clear();
+        }else if(returning)stopFlight();
     }
     bool dismiss(HWND w){
         auto i=model.get(w);
@@ -283,11 +304,39 @@ struct Manager {
         auto i=model.get(w?w:model.focus);
         if(!i||!i->available||model.group(i->group).size()<2)return;
         bool onStage=i->group==model.active;
-        model.detach(i);
+        if(!model.detach(i))return;
         if(edge&&options.sides==Both)model.assign(i->group,edge,true);
         if(onStage)apply(true);else redraw();
     }
+    HMENU styleMenu(){
+        HMENU style=CreatePopupMenu();
+        AppendMenu(style,MF_STRING,STYLE_FIRST,L"极速     120 ms");
+        AppendMenu(style,MF_STRING,STYLE_FIRST+1,L"自然     240 ms");
+        AppendMenu(style,MF_STRING,STYLE_FIRST+2,L"灵动     360 ms");
+        CheckMenuRadioItem(style,STYLE_FIRST,STYLE_FIRST+2,STYLE_FIRST+options.style,MF_BYCOMMAND);
+        return style;
+    }
     void option(int idx){
+        if(idx>=THEME_FIRST&&idx<THEME_FIRST+3){
+            options.theme=idx-THEME_FIRST;options.save();panel.setTheme();return;
+        }
+        if(idx==SPACE_MENU||idx==STYLE_MENU){
+            if(menuOpen||(!enabled&&idx==SPACE_MENU))return;
+            auto m=idx==STYLE_MENU?styleMenu():library.menu(model.active&&!desk.suspended);
+            if(panel.gpu&&IsWindowVisible(panel.window)){
+                panel.sheet.begin(m,idx==SPACE_MENU);
+                if(panel.keyboard)panel.sheet.step(1);
+                panel.lift.target=0;panel.wake();return;
+            }
+            RECT r=bounds(panel.window);
+            int x=r.left+scaled(idx==STYLE_MENU?65:198,panel.dpi);
+            int y=r.top+scaled(idx==STYLE_MENU?616:38,panel.dpi);
+            menuOpen=true;
+            UINT id=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY,x,y,panel.window,nullptr);
+            DestroyMenu(m);menuOpen=false;
+            if(id)command(id);
+            schedule();return;
+        }
         if(idx==0){setEnabled(!enabled);return;}
         if(idx==6){PostMessage(host,WM_CLOSE,0,0);return;}
         if(idx==OPT_GLASS||idx==OPT_PINCH){
@@ -325,7 +374,7 @@ struct Manager {
             int next=snapSpeed(idx-SPEED_BASE);
             if(next!=options.speed){
                 options.speed=next;options.save();
-                for(auto& c:rail.cards)c->duration=options.duration(175);
+                for(auto& c:rail.cards)c->duration=options.hoverMs();
             }
             panel.refresh();return;
         }
@@ -372,7 +421,84 @@ struct Manager {
         }
         panel.refresh();
     }
+    void workspace(UINT cmd){
+        using namespace spaces;
+        auto notice=[&](const wchar_t* msg){
+            MessageBox(host,msg,L"轻台 · 工作空间",MB_TOPMOST|MB_ICONINFORMATION);
+        };
+        auto confirm=[&](const wstring& msg){
+            return MessageBox(host,msg.c_str(),L"轻台 · 工作空间",
+                MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION|MB_TOPMOST)==IDYES;
+        };
+        bool fresh=cmd==saveGroup||cmd==saveAll;
+        int n=fresh?library.freeSlot():int(cmd-open)%10;
+        if(n<0||n>=spaces::count||library.folder.empty())return;
+        auto& slot=library.slots[n];
+        if(!fresh&&slot.rows.empty())return;
+        auto path=library.file(n);
+        if(cmd==erase+n){
+            if(!confirm(wstring(L"删除工作空间「")+slot.header.name+L"」？已打开的窗口不会关闭。"))return;
+            if(DeleteFile(path.c_str())||GetLastError()==ERROR_FILE_NOT_FOUND)slot={};
+            else notice(L"删除失败，请检查文件权限。");
+            return;
+        }
+        if(desk.suspended||desk.inMove||rail.busy())return;
+        desk.scan(options.together);
+        if(cmd==spaces::open+n){
+            vector<Item*> match;
+            auto pick=[&](size_t k,const Row& r,const vector<Item*>& choices,Item*& selected){
+                auto m=CreatePopupMenu();
+                auto title=L"第 "+std::to_wstring(k+1)+L" 个窗口  ·  "+
+                           std::to_wstring(width(r.box))+L" × "+std::to_wstring(height(r.box))+
+                           L"  ·  请选择对应窗口";
+                AppendMenu(m,MF_STRING|MF_GRAYED,0,title.c_str());
+                for(size_t j=0;j<choices.size();++j)
+                    AppendMenu(m,MF_STRING,1+j,menuLabel(choices[j]).c_str());
+                AppendMenu(m,MF_SEPARATOR,0,nullptr);
+                AppendMenu(m,MF_STRING,choices.size()+1,L"跳过此窗口");
+                POINT p=mouse();SetForegroundWindow(host);
+                UINT id=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY,p.x,p.y,host,nullptr);
+                DestroyMenu(m);
+                if(id&&id<=choices.size())selected=choices[id-1];
+                return id!=0;
+            };
+            if(!slot.resolve(desk,match,pick))return;
+            size_t missing=std::count(match.begin(),match.end(),nullptr);
+            bool found=false;
+            for(size_t j=0;j<match.size();j++)if(match[j]&&!slot.rows[j].group)found=true;
+            if(!found){notice(L"没有找到保存时的台前窗口。请先打开对应应用，再恢复工作空间。");return;}
+            if(missing&&!confirm(L"有 "+std::to_wstring(missing)+L" 个窗口未匹配。只恢复其余窗口吗？"))return;
+            if(ending||!enabled)return;
+            if(slot.stage(desk,match))apply(true);
+            else notice(L"窗口状态发生了变化，请重新选择工作空间。");
+            return;
+        }
+        Layout draft=slot;
+        if(cmd!=spaces::rename+n){
+            if(!fresh&&!confirm(wstring(L"覆盖工作空间「")+slot.header.name+L"」的布局？"))return;
+            if(!draft.capture(desk,fresh?cmd==saveAll:slot.header.all)){
+                notice(L"无法保存。请确保台前有可管理的窗口，每个工作空间最多保存 128 个窗口。");return;
+            }
+        }
+        if(fresh||cmd==spaces::rename+n){
+            if(fresh)lstrcpyn(draft.header.name,(L"工作空间 "+std::to_wstring(n+1)).c_str(),33);
+            if(DialogBoxParam(module,MAKEINTRESOURCE(101),host,spaces::nameProc,(LPARAM)draft.header.name)!=IDOK)return;
+        }
+        if(draft.write(path))slot=std::move(draft);
+        else notice(L"保存失败。请检查名称和本地存储权限，原有布局未被覆盖。");
+    }
     void command(UINT cmd,HWND source=nullptr){
+        if(cmd==spaces::saveGroup||cmd==spaces::saveAll||(cmd>=spaces::open&&cmd<spaces::rename+spaces::count)){
+            if(enabled&&!ending&&!menuOpen){
+                menuOpen=true;workspace(cmd);menuOpen=false;
+                library.bind(host,enabled);schedule();
+            }
+            return;
+        }
+        if(cmd>=THEME_FIRST&&cmd<THEME_FIRST+3){option(int(cmd));return;}
+        if(cmd>=STYLE_FIRST&&cmd<=STYLE_FIRST+2){
+            options.style=int(cmd-STYLE_FIRST);options.save();stopFlight();redraw();panel.refresh();return;
+        }
         if(cmd>=OPT_GLASS&&cmd<=OPT_UPDATE){option(int(cmd));return;}
         if((cmd>=POSITION_FIRST&&cmd<POSITION_FIRST+3)||(cmd>=ANGLE_FIRST&&cmd<ANGLE_FIRST+3)||
            (cmd>=DIRECTION_FIRST&&cmd<DIRECTION_FIRST+2)){
@@ -381,7 +507,7 @@ struct Manager {
         switch(cmd){
         case ACT_TOGGLE:setEnabled(!enabled);break;
         case ACT_RECENT:{
-            auto v=model.recent();if(!v.empty())choose(model.group(v.front()).front()->hwnd,false);
+            auto v=model.recent();if(!v.empty())choose(model.independent(v.front()).front()->hwnd,false);
             break;
         }
         case ACT_DETACH:detach(source);break;
@@ -416,12 +542,25 @@ struct Manager {
         choose(w,false);
         return true;
     }
+    void setRule(wstring app,Rule rule){
+        if(desk.setRule(app,rule,options.together)){
+            if(model.active)apply();else redraw();
+        }else MessageBox(host,L"无法写入应用规则，请检查配置文件权限。",brand,MB_ICONWARNING);
+    }
     void explain(const InspectTarget& target){
         if(!target.valid())return;
         auto w=target.window;
         auto c=desk.inspect(w,nullptr,true);
         if(auto item=model.get(w);item&&item->dismissed&&(c.allowed(true)||c.previewOnly)&&!desk.suspended){
             choose(w,false);return;
+        }
+        if(c.allowed(true)&&!model.get(w)&&desk.rules.read(c.app)==Rule::Ignore){
+            menuOpen=true;
+            auto result=MessageBox(host,(L"取消忽略 "+inspectName(c)+L"，恢复默认调度规则吗？").c_str(),
+                                   brand,MB_TOPMOST|MB_YESNO|MB_ICONQUESTION);
+            menuOpen=false;
+            if(result==IDYES&&enabled&&target.valid())setRule(c.app,Rule::Default);
+            return;
         }
         bool offer=enabled&&!desk.suspended&&c.allowed(true)&&!model.get(w);
         bool elevated=enabled&&!panel.admin&&c.status==WindowStatus::Elevated;
@@ -433,7 +572,7 @@ struct Manager {
         }
         auto buttons=(offer||elevated)?MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION:MB_OK|MB_ICONINFORMATION;
         menuOpen=true;
-        auto answer=MessageBox(host,msg.c_str(),L"轻台 2.3 · 窗口检查",buttons|MB_TOPMOST);
+        auto answer=MessageBox(host,msg.c_str(),L"轻台 3.0 · 窗口检查",buttons|MB_TOPMOST);
         menuOpen=false;
         if(elevated&&answer==IDYES){
             panel.general=true;panel.open(frame);panel.focus=OPT_ADMIN;panel.keyboard=true;return;
@@ -452,6 +591,8 @@ struct Manager {
         vector<HWND> slots,recent;
         vector<InspectTarget> inspected;
         auto i=model.get(from);
+        auto ruleTarget=from?i:model.get(model.focus);
+        wstring ruleApp=ruleTarget&&!ruleTarget->previewOnly?ruleTarget->app:L"";
         if(i){
             entry(ACT_SELECT,i->previewOnly?L"切换到此应用（仅预览）":L"切换到此组");SetMenuDefaultItem(m,ACT_SELECT,FALSE);
             auto active=model.get(model.focus);
@@ -461,7 +602,7 @@ struct Manager {
                 entry(ACT_MOVE,i->side==Left?L"固定到右侧":L"固定到左侧");
                 if(i->pinned)entry(ACT_AUTO,L"恢复自动分配");
             }
-            auto members=model.group(i->group);
+            auto members=model.independent(i->group);
             if(members.size()>1){
                 entry(ACT_SPLIT,L"拆分为独立窗口");line();
                 for(auto item:members){
@@ -474,6 +615,17 @@ struct Manager {
         entry(ACT_TOGGLE,enabled?(primaryKey?L"暂停并还原\tCtrl + Alt + 空格":L"暂停并还原"):
             (primaryKey?L"开启台前调度\tCtrl + Alt + 空格":L"开启台前调度"));
         if(enabled){
+            AppendMenu(m,MF_POPUP,(UINT_PTR)library.menu(model.active!=0&&!desk.suspended),L"工作空间");
+            if(!ruleApp.empty()){
+                HMENU rules=CreatePopupMenu();
+                const wchar_t* labels[]={L"跟随全局设置",L"同一应用自动成组",L"各主窗口独立",
+                                        L"切换时不最小化",L"忽略此应用并还原窗口"};
+                for(int k=0;k<5;k++)AppendMenu(rules,MF_STRING,ACT_RULE+k,labels[k]);
+                CheckMenuRadioItem(rules,ACT_RULE,ACT_RULE+4,ACT_RULE+int(ruleTarget->rule),MF_BYCOMMAND);
+                auto name=ruleApp.substr(ruleApp.find_last_of(L"\\/")+1,35);
+                std::replace(name.begin(),name.end(),L'&',L'＆');
+                AppendMenu(m,MF_POPUP,(UINT_PTR)rules,(L"应用规则  ·  "+name).c_str());
+            }
             HMENU inspect=makeInspector(desk,rail,options,inspected,ACT_RESCAN,ACT_CHECK);
             AppendMenu(m,MF_POPUP,(UINT_PTR)inspect,L"窗口检查与手动加入");
             HMENU removed=nullptr;
@@ -485,14 +637,14 @@ struct Manager {
             if(removed)AppendMenu(m,MF_POPUP,(UINT_PTR)removed,L"已移出侧栏");
             auto groups=model.recent();
             entry(ACT_DESKTOP,model.active?L"显示桌面":L"返回最近一组",model.active||!groups.empty());
-            if(model.group(model.active).size()>1){
+            if(model.independent(model.active).size()>1){
                 entry(ACT_TILE,L"平铺当前组");
                 entry(ACT_DETACH,detachKey?L"将当前窗口移出组\tCtrl + Alt + G":L"将当前窗口移出组");
             }
             if(!groups.empty()){
                 HMENU sub=CreatePopupMenu();
                 for(auto id:groups){
-                    auto items=model.group(id);auto name=menuLabel(items[0]);
+                    auto items=model.independent(id);auto name=menuLabel(items[0]);
                     if(items.size()>1)name+=L"  ("+std::to_wstring(items.size())+L")";
                     AppendMenu(sub,MF_STRING,ACT_GROUPS+UINT(recent.size()),name.c_str());
                     recent.push_back(items[0]->hwnd);
@@ -514,6 +666,8 @@ struct Manager {
         for(int i=0;i<2;i++)AppendMenu(direction,MF_STRING,DIRECTION_FIRST+i,directionLabels[i]);
         CheckMenuRadioItem(direction,DIRECTION_FIRST,DIRECTION_FIRST+1,DIRECTION_FIRST+!options.outerNear,MF_BYCOMMAND);
         AppendMenu(m,MF_POPUP,(UINT_PTR)direction,L"景深方向");
+        auto style=styleMenu();
+        AppendMenu(m,MF_POPUP|(options.motion?0:MF_GRAYED),(UINT_PTR)style,L"动画风格（1×）");
         HMENU speed=CreatePopupMenu();
         for(int rate:{50,75,100,125,150,175,200}){
             auto text=speedLabel(rate);
@@ -526,6 +680,10 @@ struct Manager {
         auto task=[&](UINT id,const wchar_t* title,bool on){
             AppendMenu(more,MF_STRING|(on?MF_CHECKED:0),id,title);
         };
+        HMENU theme=CreatePopupMenu();
+        for(int k=0;k<3;k++)AppendMenu(theme,MF_STRING,THEME_FIRST+k,themeNames[k]);
+        CheckMenuRadioItem(theme,THEME_FIRST,THEME_FIRST+2,THEME_FIRST+options.theme,MF_BYCOMMAND);
+        AppendMenu(more,MF_POPUP,(UINT_PTR)theme,L"外观模式");
         task(OPT_GLASS,L"液态玻璃",options.glass);
         task(OPT_PINCH,L"双指捏合移出侧栏",options.pinch);
         panel.login=panel.startup.state();
@@ -540,6 +698,7 @@ struct Manager {
         UINT cmd=TrackPopupMenuEx(m,TPM_RIGHTBUTTON|TPM_RETURNCMD|TPM_NONOTIFY,p.x,p.y,host,nullptr);
         DestroyMenu(m);PostMessage(host,WM_NULL,0,0);menuOpen=false;
         if(cmd>=SPEED_BASE+speedMin&&cmd<=SPEED_BASE+speedMax)option((int)cmd);
+        else if(cmd>=ACT_RULE&&cmd<=ACT_RULE+4&&enabled&&!ruleApp.empty())setRule(ruleApp,Rule(cmd-ACT_RULE));
         else if(cmd>=ACT_CHECK&&cmd-ACT_CHECK<inspected.size())explain(inspected[cmd-ACT_CHECK]);
         else if(cmd>=ACT_WINDOW && cmd-ACT_WINDOW<slots.size())choose(slots[cmd-ACT_WINDOW],false);
         else if(cmd>=ACT_GROUPS&&cmd-ACT_GROUPS<recent.size())choose(recent[cmd-ACT_GROUPS],false);
@@ -550,7 +709,7 @@ struct Manager {
         BOOL animate=TRUE;
         SystemParametersInfo(SPI_GETCLIENTAREAANIMATION,0,&animate,0);systemMotion=animate;
         auto prior=frame;
-        frame.read();
+        stopFlight();clock.refresh();frame.read();
         if(enabled&&(frame.dpi!=prior.dpi||!EqualRect(&frame.work,&prior.work))){
             desk.scan(options.together);
             for(auto& i:model.items)i.fitted=false;
@@ -560,9 +719,14 @@ struct Manager {
         schedule();
     }
     void timer(UINT t){
-        if(t==T_FLIGHT){if(!flight.step())KillTimer(host,t);return;}
+        if(t==T_FLIGHT){
+            if(flight.composed&&flight.step(motion::ticks()))SetTimer(host,t,10,nullptr);
+            else KillTimer(host,t);
+            return;
+        }
         KillTimer(host,t);
         switch(t){
+        case motion::fallbackTimer:nextFrame();break;
         case T_SYNC:syncPending=false;sync();break;
         case T_RECHECK:sync();break;
         case T_RETRACT:{
@@ -579,7 +743,7 @@ struct Manager {
                 SetForegroundWindow(pendingFocus);
             pendingFocus=nullptr;quietUntil=0;sync();break;
         }
-        case T_DISPLAY:screenChanged();break;
+        case T_DISPLAY:if(menuOpen)SetTimer(host,T_DISPLAY,300,nullptr);else screenChanged();break;
         case T_TRAY:tray(true);break;
         }
     }
@@ -595,10 +759,10 @@ struct Manager {
         taskbarCreated=RegisterWindowMessage(L"TaskbarCreated");
         frame.read();
         BOOL animate=TRUE;SystemParametersInfo(SPI_GETCLIENTAREAANIMATION,0,&animate,0);systemMotion=animate;
-        panel.init(host,&options);rail.init(host);
+        clock.init(host);panel.init(host,&options);rail.init(host);
         panel.admin=instance::elevated();
 #ifndef STAGELITE_QA
-        options.load();
+        options.load();desk.rules.path=options.path;library.load(options.path);
         primaryKey=RegisterHotKey(host,ACT_TOGGLE,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_SPACE);
         panel.hotkey=primaryKey;
         setEnabled(true);
@@ -614,11 +778,11 @@ struct Manager {
         if(ending)return;
         ending=true;setEnabled(false);tray(false);
         if(primaryKey)UnregisterHotKey(host,ACT_TOGGLE);
-        rail.hide();DestroyWindow(host);current=nullptr;
+        panel.endGlass();clock.close();rail.hide();DestroyWindow(host);current=nullptr;
     }
     LRESULT state(WPARAM field)const{
         switch(field){
-        case instance::Version:return 2;
+        case instance::Version:return instance::majorVersion;
         case instance::Revision:return instance::revision;
         case instance::OuterNear:return options.outerNear;
         case instance::Enabled:return enabled;
@@ -653,6 +817,7 @@ struct Manager {
     static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         auto a=current;
         if(!a||!a->host)return DefWindowProc(w,msg,wp,lp);
+        if(a->menuOpen&&(msg==MSG_PICK||msg==MSG_JOIN||msg==MSG_TRANSFER||msg==MSG_DISMISS))return 0;
         if(a->taskbarCreated&&msg==a->taskbarCreated){
             a->trayAdded=false;a->trayRetries=0;a->tray(true);return 0;
         }
@@ -666,12 +831,15 @@ struct Manager {
 #endif
             }
             return 0;
+        case motion::wake:if(a->enabled)a->clock.request();return 0;
+        case motion::frame:if(!a->ending)a->nextFrame();return 0;
         case MSG_TRAY:
             if(lp==WM_RBUTTONUP||lp==WM_CONTEXTMENU)a->menu();
             else if(lp==WM_LBUTTONUP||lp==NIN_SELECT||lp==NIN_KEYSELECT)a->panel.open(a->frame);
             return 0;
         case WM_TIMER:a->timer(UINT(wp));return 0;
         case WM_HOTKEY:case WM_COMMAND:
+            if(a->menuOpen)return 0;
             if(msg==WM_COMMAND&&LOWORD(wp)==ACT_DETACH)a->detach((HWND)lp,HIWORD(wp));
             else a->command(LOWORD(wp),msg==WM_COMMAND?(HWND)lp:nullptr);
             return 0;
@@ -683,14 +851,20 @@ struct Manager {
             return 0;
         }
         case MSG_MENU:a->menu((HWND)wp);return 0;
-        case MSG_PANEL:a->option(int(wp));return 0;
+        case MSG_PANEL:if(!a->menuOpen)a->option(int(wp));return 0;
         case MSG_OTHER:a->panel.open(a->frame);return 0;
         case MSG_EDGE:
             if(a->enabled&&!a->desk.suspended&&(wp&a->options.sides)&&!(wp&a->rail.revealed)){
                 a->rail.revealed=Sides(wp);a->redraw();
             }return 0;
         case MSG_WHEEL:a->rail.offset[sideIndex(Sides(lp))]+=wp?1:-1;a->redraw();return 0;
-        case WM_DPICHANGED:case WM_SETTINGCHANGE:case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if(lp&&!lstrcmpi((LPCWSTR)lp,L"ImmersiveColorSet")){
+                if(!a->options.theme&&IsWindowVisible(a->panel.window))a->panel.setTheme();
+                return 0;
+            }
+            [[fallthrough]];
+        case WM_DPICHANGED:case WM_DISPLAYCHANGE:
             SetTimer(w,T_DISPLAY,300,nullptr);return 0;
         case WM_QUERYENDSESSION:return TRUE;
         case WM_ENDSESSION:if(!wp)return 0;[[fallthrough]];

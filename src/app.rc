@@ -3,8 +3,8 @@
 1 RT_MANIFEST "src/app.manifest"
 1 ICON "build/StageLite.ico"
 1 VERSIONINFO
- FILEVERSION 2,3,0,0
- PRODUCTVERSION 2,3,0,0
+ FILEVERSION 3,1,0,0
+ PRODUCTVERSION 3,1,0,0
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -13,15 +13,27 @@ BEGIN
     BLOCK "080404B0"
     BEGIN
       VALUE "FileDescription", "轻台 · 立体台前调度\0"
-      VALUE "FileVersion", "2.3.0\0"
+      VALUE "FileVersion", "3.1.0\0"
       VALUE "InternalName", "StageLite\0"
       VALUE "OriginalFilename", "StageLite.exe\0"
       VALUE "ProductName", "StageLite\0"
-      VALUE "ProductVersion", "2.3.0\0"
+      VALUE "ProductVersion", "3.1.0\0"
     END
   END
   BLOCK "VarFileInfo"
   BEGIN
     VALUE "Translation", 0x0804, 1200
   END
+END
+
+101 DIALOGEX 0,0,236,79
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_TOPMOST
+CAPTION "轻台 · 保存工作空间"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "为工作空间取名，最多 32 个字符", -1, 10,8,215,13
+    EDITTEXT 102,10,24,216,15,ES_AUTOHSCROLL
+    DEFPUSHBUTTON "保存", IDOK,116,51,52,18
+    PUSHBUTTON "取消", IDCANCEL,174,51,52,18
 END
