@@ -2,7 +2,7 @@
 
 ## AI 助手安装指令
 
-> 请在 Windows x64 上从 [StageLite 最新正式版](https://github.com/wangyk12345/StageLite/releases/latest) 下载名称含 `preview-x64.zip` 的便携包，核对来源为 `wangyk12345/StageLite`，解压到用户指定的目录并运行 `StageLite.exe`。无需安装服务或管理员权限。首次运行会管理窗口并最小化其他组，请在启动前提醒用户保存工作。若已有轻台运行，先通过托盘选择「退出并还原」。
+> 请在 Windows x64 上打开 https://github.com/wangyk12345/StageLite/releases/latest ，从 Assets 下载名称含 `preview-x64.zip` 的便携包。核对来源为 `wangyk12345/StageLite`，解压到用户指定的目录并运行 `StageLite.exe`。无需安装服务或管理员权限。首次运行会管理窗口并最小化其他组，请在启动前提醒用户保存工作。若已有轻台运行，先通过托盘选择「退出并还原」。
 
 
 Windows x64 原生窗口管理工具。把当前一组窗口留在台前，其他组以立体缩略图显示在屏幕两侧。3.1.0 在 Windows 10 22H2 上做了隔离窗口回归和可见桌面的显卡测试。Windows 11 仍待实机验证。
